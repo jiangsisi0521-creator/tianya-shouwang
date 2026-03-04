@@ -3,7 +3,7 @@ import os
 # API Keys - 从环境变量读取，本地可在 .env 文件中配置
 QWEATHER_KEY = os.getenv("QWEATHER_KEY", "")
 AI_STUDIO_TOKEN = os.getenv("AI_STUDIO_TOKEN", "")
-MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "pk.eyJ1IjoibWFwYm94IiwiYSI6ImNpejY4NXVycTA2emYycW1vNGpzdG4zcXgifQ.rJcFIG214AriISLbB6B5aw")
+MAPBOX_TOKEN = os.getenv("MAPBOX_TOKEN", "")
 BAIDU_AK = os.getenv("BAIDU_AK", "")
 
 # Paths
