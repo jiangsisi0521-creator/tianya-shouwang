@@ -496,10 +496,10 @@ def render():
         st.markdown(
             "<div class='login-header'>"
             "    <div class='logo-wrapper'>🛰️</div>"
-            "    <div class='login-title'>天涯守望</div>"
+            "    <div class='login-title'>天枢安途</div>"
             "    <div class='divider-line'></div>"
             "    <div class='terminal-status'>"
-            "        <span>户外探险全周期智能生命保障系统</span>"
+            "        <span>高原探险全周期生命智能监护平台</span>"
             "    </div>"
             "</div>",
             unsafe_allow_html=True
@@ -508,32 +508,41 @@ def render():
         st.write("")
 
         username = st.text_input("账号", placeholder="账号：请输入用户名")
-        full_name = st.text_input("姓名", placeholder="姓名：您的真实姓名或昵称")
         password = st.text_input("密码", type="password", placeholder="密码：请输入登录密码")
 
-        if st.button("登录系统"):
+        if st.button("注册/登录系统"):
             if username.strip():
                 uname = username.strip()
-                fname = full_name.strip() or uname  # 如果没填姓名，默认用用户名
+                if len(uname) < 4:
+                    st.error("账号长度必须大于等于4个字符！")
+                    return
+
                 user = get_user_by_username(uname)
                 if not user:
-                    pwd = (password or "").strip() or "123456"
-                    add_user(uname, pwd, "")
-                    user = get_user_by_username(uname)
+                    # Register the user if they don't exist
+                    if len(password) < 8 or not any(char.isdigit() for char in password) or not any(char.isalpha() for char in password):
+                        st.error("密码必须至少8个字符，包含字母和数字！")
+                        return
 
+                    pwd = password.strip()
+                    add_user(uname, pwd, "")
+                    st.success(f"注册成功，欢迎 {uname}！请继续登录。")
+                    return
+                else:
+                    # Validate the password for existing users
+                    if user['password'] != password:
+                        st.error("密码错误，请重试！")
+                        return
+
+                # Successful login
                 st.session_state['logged_in'] = True
                 st.session_state['username'] = uname
-                # ✅ 新增：存储用户姓名到 session_state
-                if not st.session_state.get('user_info'):
-                    st.session_state['user_info'] = {}
-                st.session_state['user_info']['name'] = fname
-                
+
                 if user:
                     st.session_state['user_id'] = int(user["id"])
-                    st.session_state['user_info']['user_id'] = int(user["id"])
                     profile_done = bool(user["profile_complete"]) if "profile_complete" in user.keys() else bool(user["age"])
                     st.session_state['profile_complete'] = profile_done
-                st.success(f"登录成功，欢迎 {fname}！正在进入系统...")
+                st.success(f"登录成功，欢迎 {uname}！正在进入系统...")
                 _safe_rerun()
             else:
                 st.error("请输入有效账号")

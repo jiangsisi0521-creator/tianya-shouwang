@@ -41,10 +41,14 @@ def _ensure_user_profile_columns(conn):
         conn.execute("ALTER TABLE users ADD COLUMN profile_complete INTEGER DEFAULT 0")
     if not _column_exists(conn, "users", "chronic_conditions"):
         conn.execute("ALTER TABLE users ADD COLUMN chronic_conditions TEXT DEFAULT ''")
+    if not _column_exists(conn, "users", "altitude_history"):
+        conn.execute("ALTER TABLE users ADD COLUMN altitude_history TEXT DEFAULT ''")
     if not _column_exists(conn, "users", "fitness_level"):
         conn.execute("ALTER TABLE users ADD COLUMN fitness_level TEXT DEFAULT '轻度运动'")
     if not _column_exists(conn, "users", "altitude_experience"):
         conn.execute("ALTER TABLE users ADD COLUMN altitude_experience TEXT DEFAULT '无'")
+    if not _column_exists(conn, "users", "hai_score"):
+        conn.execute("ALTER TABLE users ADD COLUMN hai_score REAL DEFAULT NULL")
 
 def add_user(username, password, emergency_contact=""):
     with get_conn() as conn:
@@ -75,7 +79,8 @@ def get_user_by_id(user_id):
 
 
 def update_user_profile(user_id, age, height, weight, bmi, bmi_status,
-                        chronic_conditions=None, fitness_level=None, altitude_experience=None):
+                        chronic_conditions=None, fitness_level=None, altitude_experience=None,
+                        altitude_history=None, hai_score=None):
     with get_conn() as conn:
         conn.execute(
             """
@@ -83,11 +88,13 @@ def update_user_profile(user_id, age, height, weight, bmi, bmi_status,
             SET age = ?, height = ?, weight = ?, bmi = ?, bmi_status = ?, profile_complete = 1,
                 chronic_conditions = COALESCE(?, chronic_conditions),
                 fitness_level = COALESCE(?, fitness_level),
-                altitude_experience = COALESCE(?, altitude_experience)
+                altitude_experience = COALESCE(?, altitude_experience),
+                altitude_history = COALESCE(?, altitude_history),
+                hai_score = COALESCE(?, hai_score)
             WHERE id = ?
             """,
             (int(age), float(height), float(weight), float(bmi), str(bmi_status),
-             chronic_conditions, fitness_level, altitude_experience, int(user_id)),
+             chronic_conditions, fitness_level, altitude_experience, altitude_history, hai_score, int(user_id)),
         )
         conn.commit()
 

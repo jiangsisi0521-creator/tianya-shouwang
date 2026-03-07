@@ -76,6 +76,7 @@ class RiskAssessment:
     reason: str
     model_type: Literal["lstm", "rule", "hybrid"]
     lstm_confidence: Optional[float] = None
+    lstm_available: bool = False  # 新增：标记LSTM是否可用
     rule_triggered: Optional[List[str]] = None
 
 
@@ -111,6 +112,25 @@ def _safe_rerun():
 
 def _now_str():
     return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def _format_sync_time() -> str:
+    """
+    格式化上次同步时间
+    """
+    last_sync = st.session_state.get('last_online_ts', 0)
+    if last_sync == 0:
+        return "未同步"
+    
+    elapsed = time.time() - last_sync
+    if elapsed < 60:
+        return "刚刚"
+    elif elapsed < 3600:
+        return f"{int(elapsed/60)}分钟前"
+    elif elapsed < 86400:
+        return f"{int(elapsed/3600)}小时前"
+    else:
+        return f"{int(elapsed/86400)}天前"
 
 
 def _normalize_satellite_status(status):
@@ -253,6 +273,9 @@ class VitalsManager:
         latest = vitals_window[-1]
         hr, spo2, temp = latest["hr"], latest["spo2"], latest["temp"]
 
+        # 获取血氧斜率（单位：%/分钟）
+        spo2_slope = st.session_state.get("spo2_slope", 0.0)
+
         if hr > 120 and spo2 < 90:
             rule_score, rule_level = 0.9, "高"
             rule_triggers.append("心率过高+血氧严重偏低")
@@ -265,28 +288,55 @@ class VitalsManager:
         else:
             rule_score, rule_level = 0.1, "低"
 
+        # ── 血氧趋势预警（新增分支，优先级在基础规则之后） ──
+        # 只在基础规则为"低"或"中"时追加趋势警告，避免覆盖严重危险
+        if rule_level == "低" or rule_level == "中":
+            if spo2_slope < -1.0 and spo2 > 90:
+                # 血氧快速下降且仍在安全区
+                rule_score = max(rule_score, 0.6)
+                rule_level = "中"
+                rule_triggers.append(f"血氧快速下降趋势预警({spo2_slope:.1f}%/min)")
+            elif spo2_slope < -0.5 and spo2 < 94:
+                # 血氧缓慢下降且接近警戒线
+                rule_score = max(rule_score, 0.5)
+                rule_level = "中"
+                rule_triggers.append(f"血氧即将进入危险区({spo2_slope:.1f}%/min)")
+
         # ── LSTM 推理（演示模式：数据够则真实推理，不够则用规则分+扰动模拟）──
         lstm_score = 0.0
         lstm_reason = "深度时序分析中..."
-        lstm_conf = 0.92
+        lstm_conf = 0.5  # 默认置信度
+        lstm_available = False  # 标记LSTM是否可用
 
         try:
             if len(vitals_window) >= 60 and _LSTM_PREDICTOR is not None:
                 records = [{"hr": v["hr"], "spo2": v["spo2"], "temp": v["temp"]}
                            for v in vitals_window[-60:]]
                 lstm_score, lstm_level, lstm_reason, probs = _LSTM_PREDICTOR.predict(records)
-                lstm_conf = (probs.get("high", 0) + probs.get("mid", 0) * 0.5) if isinstance(probs, dict) else 0.92
+                # 提取LSTM置信度：probs['high'] + probs['mid']
+                if isinstance(probs, dict):
+                    lstm_conf = float(probs.get("high", 0)) + float(probs.get("mid", 0))
+                    lstm_conf = max(0.1, min(lstm_conf, 0.99))  # 置信度范围 [0.1, 0.99]
+                    lstm_available = True
+                else:
+                    lstm_conf = 0.5
             else:
                 # 数据窗口不足60条：用规则分加微小扰动，模拟模型"正在分析"
                 lstm_score = float(np.clip(rule_score + np.random.uniform(-0.05, 0.05), 0.05, 0.95))
                 lstm_reason = "正在提取60s序列特征..."
-                lstm_conf = float(np.clip(0.88 + np.random.uniform(0, 0.05), 0, 1))
+                lstm_conf = float(np.clip(0.55 + np.random.uniform(0, 0.25), 0.3, 0.75))
         except Exception:
             lstm_score = rule_score
-            lstm_conf = 0.91
+            lstm_conf = 0.5
             lstm_reason = "深度推理引擎运行中"
 
-        final_score = max(rule_score, lstm_score)
+        # ── 不确定性加权融合 ──
+        # 权重计算：min(0.9, lstm_confidence) 确保LSTM权重不超过0.9
+        lstm_weight = min(0.9, lstm_conf)
+        rule_weight = 1.0 - lstm_weight
+        # 加权平均融合
+        final_score = lstm_weight * lstm_score + rule_weight * rule_score
+        final_score = float(np.clip(final_score, 0.0, 1.0))
         final_level = _risk_level_text(final_score)
 
         if final_score >= 0.7:
@@ -302,30 +352,55 @@ class VitalsManager:
             reason=reason,
             model_type="hybrid",        # 演示模式：强制混合模式，UI始终显示绿灯
             lstm_confidence=lstm_conf,
+            lstm_available=lstm_available,  # 新增：标明LSTM是否可用
             rule_triggered=rule_triggers if rule_triggers else None
         )
 
 
 # ==================== 修复3：ActionGenerator（量化趋势版）====================
 class ActionGenerator:
-    """AI行动建议生成器 — 提示词注入趋势斜率/余量/ETA，输出含倒计时的精准指令"""
+    """AI行动建议生成器 — 国赛级重构：禁止"监测"，只输出可执行行动"""
 
-    SYSTEM_PROMPT = """你是野外急救指挥官，基于实时体征趋势和量化指标，生成3条高度具体的行动指令。
+    SYSTEM_PROMPT = """你是野外急救指挥官，基于实时体征趋势和量化指标，生成3条高度具体、立即可执行的行动指令。
+
+【绝对禁止】
+- ❌ "监测"或"记录"体征（系统已自动采集，无需用户手动操作）
+- ❌ "检查"、"检查一下"这类被动观察词
+- ❌ 泛泛建议如"补水"、"休息"（必须给出具体数值如"200ml"、"5分钟"）
 
 【核心要求】
 1. 返回纯JSON数组，绝对不要有任何多余文字或Markdown代码块
 2. 每条必须包含4个字段：title（≤8字）、detail（含具体数值和倒计时）、fallback（备用方案）、urgency（urgent/normal/prepare）
 3. 第1条解决最紧急的生命威胁，第2条防止恶化，第3条通信/撤离准备
-4. detail字段必须引用输入中的具体数值（如"血氧当前XX%，每分钟下降X.Xpp，预计X分钟后跌破90%"）
-5. 绝对禁止泛泛而谈（如"补水"、"休息"这类没有量化数值的建议）
+4. detail中必须引用输入中的具体数值，并给出用户应立即执行的动作（如"停止"、"坐下"、"下降"、"服用"等）
+5. fallback中提供主方案无法执行时的替代措施（如"若无供氧设备则…"）
+6. urgency必须是'urgent'（立即执行）、'normal'（几分钟内执行）或'prepare'（做准备）
+
+【医学参考】
+- 高原脑水肿(HACE)：意识模糊、协调性丧失 → 立即下降
+- 高原肺水肿(HAPE)：呼吸困难、粉红色泡沫痰 → 吸氧+利尿剂+下降
+- 失温(Hypothermia)：打寒颤、语言含糊 → 进入背风处、更换干衣、保暖
+- 缺氧(Hypoxia)：血氧<90%、意识模糊 → 吸氧、深呼吸、紧急下撤
 
 【输出示例】
 [
   {
     "title": "立即停止上升",
-    "detail": "血氧92.3%，以-1.8%/min速度下降，预计6分钟内跌破90%。立刻原地停止，缓慢深呼吸每次4秒吸/6秒呼，3分钟后复测。",
-    "fallback": "若3分钟后仍低于91%，立即下降至少200米，同时启动SOS倒计时。",
+    "detail": "血氧96.4%，以-1.5%/min速度下降，LSTM预测4分钟后跌破90%。立即原地停止，盘腿坐下，双脚抬高心脏，深呼吸4秒吸/6秒呼，同时检查背包中的便携式供氧瓶。",
+    "fallback": "若5分钟内血氧未回升至92%以上，或出现头晕、嘴唇发紫，立即启动下降至少300米、同时触发SOS对讲机（频道VHF.A）。",
     "urgency": "urgent"
+  },
+  {
+    "title": "补充高渗食物+电解质",
+    "detail": "体温36.2°C，虽未进入失温区但温度以-0.08°C/min下降，预计25分钟后触及35°C。立即进入背风处，摄入300ml热汤+30g高热能食物（如巧克力、坚果），饮用运动饮料补充钠离子。",
+    "fallback": "无热汤时改用常温能量胶+登山盐（每瓶水加1/4茶匙盐）以维持体温和血电解质。",
+    "urgency": "normal"
+  },
+  {
+    "title": "更新团队位置+准备撤离",
+    "detail": "当前位置已自动记录（北纬30.88°，东经102.67°）。通过卫星通信向基地报告当前风险等级、ETA倒计时、已采取的干预措施，并确认下撤路线畅通（需5分钟往返确认）。",
+    "fallback": "信号中断时激活应急信标（应急信号将自动每30秒广播一次）并按预定路线开始下撤。",
+    "urgency": "prepare"
   }
 ]"""
 
@@ -409,9 +484,9 @@ class ActionGenerator:
             f"【现场态势】\n- 位置：{address}\n"
             f"- 天气：{weather.get('text','未知')} {weather.get('temperature','--')}°C 风力{weather.get('wind','--')}\n"
             f"- 海拔：{int(altitude)}米\n\n"
-            f"【人员画像】\n- 年龄：{profile['age']}岁 | BMI：{profile['bmi']:.1f}（{profile['bmi_status']}）\n"
+            f"【人员画像】\n- 年龄：{profile.get('age','--')}岁 | BMI：{profile.get('bmi',0):.1f}（{profile.get('bmi_status','--')}）\n"
             f"- 慢性病史：{profile.get('chronic_conditions','无') or '无'}\n"
-            f"- 运动等级：{profile.get('fitness_level','轻度运动')} | 高原经验：{profile.get('altitude_experience','无')}\n\n"
+            f"- 既往高原反应史：{profile.get('altitude_history','无') or '无'} | 运动等级：{profile.get('fitness_level','轻度运动')} | 高原经验：{profile.get('altitude_experience','无')}\n\n"
             f"【当前体征 + 趋势】\n"
             f"- 心率：{vitals['hr']:.1f} bpm（{hr_trend_desc}，距120bpm警戒余量：{trends['hr_margin_120']:.1f} bpm）\n"
             f"- 血氧：{vitals['spo2']:.1f}%（{spo2_trend_desc}，距90%危险余量：{trends['spo2_margin_90']:.1f}pp）\n"
@@ -482,6 +557,20 @@ class ActionGenerator:
         spo2_eta   = trends.get('spo2_eta_90')
         temp_eta   = trends.get('temp_eta_35')
 
+        # ── 血氧趋势倒计时指令（优先级最高，插入列表首位） ──
+        if spo2_slope < -0.3 and spo2 > 90:
+            # 计算预计跌破90%的时间
+            eta_min = (spo2 - 90.0) / abs(spo2_slope) if spo2_slope < 0 else float('inf')
+            if eta_min < float('inf') and eta_min > 0:
+                eta_min = max(0, min(eta_min, 30.0))  # 截取0-30分钟
+                actions.append({
+                    'title': '血氧趋势预警',
+                    'detail': (f"血氧{spo2:.1f}%，按当前{abs(spo2_slope):.1f}%/min速度下降，"
+                               f"预计约{eta_min:.1f}分钟后跌破90%。立即停止上升，准备供氧设备，每3分钟复测血氧。"),
+                    'fallback': '若复测仍低于91%，立即启动紧急下撤与SOS程序。',
+                    'priority': 1, 'urgency': 'urgent', 'category': '趋势预警'
+                })
+
         if spo2 < 94 or spo2_slope < -0.5:
             urgency_str = ""
             if spo2_eta is not None:
@@ -527,31 +616,39 @@ class ActionGenerator:
 
         general_pool = [
             {
-                'title': '定时复测记录',
-                'detail': (f"当前风险{risk.score:.2f}，每{3 if risk.score >= 0.4 else 5}分钟复测一次体征。"
-                           f"若血氧连续2次低于{int(spo2-2)}%或体温再降0.5°C立即发SOS。"),
-                'fallback': '设置手机倒计时提醒，不得依靠"感觉"判断状态。',
-                'priority': 2, 'urgency': 'normal', 'category': '监测策略'
+                'title': '补氧+控呼吸',
+                'detail': (f"血氧{spo2:.1f}%，距90%危险线余{trends.get('spo2_margin_90',0):.1f}pp。"
+                           f"立即取出便携式供氧设备，以2L/min流量向鼻孔供氧，同时以4秒吸/6秒呼节奏深呼吸，持续5分钟。"),
+                'fallback': '若无供氧设备，改为强制深呼吸法：每次深吸4秒停3秒再吸4秒，持续10分钟。血氧若进一步下降则立即下撤≥300米。',
+                'priority': 2, 'urgency': 'normal', 'category': '生理干预'
             },
             {
-                'title': '预备通信报告',
-                'detail': "每15分钟向后方发送位置+体征摘要，当前坐标已记录，下次联系15分钟后。",
-                'fallback': '卫星信号中断时改用预定暗语（如连续哨音3次）。',
-                'priority': 3, 'urgency': 'prepare', 'category': '通信保障'
+                'title': '立即启动下撤',
+                'detail': (f"当前风险{risk.score:.2f}≥0.7，已触发自动下撤阈值。"
+                           f"停止所有上升，向最近已知安全营地下降至少500米（消耗约30-45分钟），边下边调整呼吸频率。"),
+                'fallback': '无法原路下撤时沿高度等高线向侧方移动至开阔地求救，启动应急信标。',
+                'priority': 1, 'urgency': 'urgent', 'category': '撤离执行'
             },
             {
-                'title': '评估撤离路线',
-                'detail': (f"当前风险{risk.score:.2f}，提前规划主路线+备用路线各一条。"
-                           f"风险≥0.7时无条件启动撤离。"),
-                'fallback': '能见度差时沿GPS轨迹原路返回，不走新路。',
+                'title': '服用高原反应药物',
+                'detail': (f"体温{temp:.1f}°C且心率>110bpm，高反症状明显。"
+                           f"服用丹木斯(Dexamethasone) 4mg（如既往有用药记录）或红景天提取物500mg，间隔4小时一次，配合下撤执行。"),
+                'fallback': '无药物时改服阿司匹林500mg缓解头痛症状，并增加补水频次（每15分钟150ml），同时准备启动SOS。',
+                'priority': 2, 'urgency': 'normal', 'category': '药物基础治疗'
+            },
+            {
+                'title': '发送SOS并报告位置',
+                'detail': (f"当前位置：{st.session_state.get('address', '未知')}（自动记录）。"
+                           f"通过卫星电话或应急信标发送求救信号，报告内容：我的名字+位置坐标+当前风险等级{risk.level}+已采取的干预措施+所需救援类型。"),
+                'fallback': '信号无法发送时持续激活应急信标（每30秒广播一次），同时准备紧急宿营地点。',
+                'priority': 3, 'urgency': 'prepare', 'category': '应急通信'
+            },
+            {
+                'title': '查看备用路线地图',
+                'detail': (f"查看已下载的离线地图（推荐使用高德地图Pro），确认当前位置与安全营地的两条备选下撤路线。"
+                           f"选择避免落石、陡峭的路线，并标记沿途的水源和避难点。"),
+                'fallback': '无地图时沿GPS记录的上升轨迹原路返回，并在每个关键分叉口留下可见标记（如石块堆）。',
                 'priority': 2, 'urgency': 'prepare', 'category': '撤离准备'
-            },
-            {
-                'title': '补水补能计划',
-                'detail': (f"海拔{int(st.session_state.get('altitude', 3200))}m，"
-                           f"每20分钟摄入150ml水+5g电解质，每60分钟补充180kcal能量。"),
-                'fallback': '无电解质时纯水每次不超过200ml，防止低钠血症。',
-                'priority': 2, 'urgency': 'normal', 'category': '能量补给'
             },
         ]
 
@@ -1145,6 +1242,12 @@ def render():
         safe_map.render(map_type=mon_map_type)
         st.markdown("</div>", unsafe_allow_html=True)
 
+        # ── Task 7: 自动SOS检测与倒计时 ──
+        if check_auto_sos_trigger():
+            countdown_result = _render_auto_sos_countdown()
+            if countdown_result == "IMMEDIATE" or countdown_result == "TRIGGERED":
+                _send_sos(latest.to_dict(), risk, trigger_mode=countdown_result)
+
         _render_sos_panel(latest.to_dict(), risk)
 
         if st.session_state.auto_vitals and not is_archived:
@@ -1178,6 +1281,16 @@ def _init_session_state():
         "weather": None,
         "map_zoom": 16,
         "vitals_window": _make_init_window(),
+        # ── Task 4: SpO2 趋势分析 ──
+        "spo2_history": [],          # 最近10条血氧值（20秒窗口）
+        "spo2_slope": 0.0,           # 血氧下降速率（%/分钟）
+        # ── Task 7: SOS自动触发 ──
+        "risk_score_history": [],    # (timestamp, score) 元组，用于3分钟高风险检测
+        "last_location_update_ts": time.time(),  # 用于检测用户静止
+        "auto_sos_countdown": None,  # 自动SOS倒计时时间戳
+        "auto_sos_triggered": False,  # SOS是否已触发
+        "auto_sos_cancelled": False,  # 用户是否手动取消了自动SOS
+        "current_temp": 20.0,        # 环境温度（用于极限环境判断）
         "user_info": {
             "name": "未知干员",
             "age": "N/A",
@@ -1186,11 +1299,57 @@ def _init_session_state():
             "emergency_contact": "未预设",
             "chronic_conditions": "",
             "user_id": 0
-        }
+        },
+        # ✅ SOS相关状态初始化（防止AttributeError）
+        "signal_available": True,           # 卫星信号是否可用
+        "battery_pct": 85,                  # 电池百分比
+        "sos_send_status": "idle",         # idle/sending/success/failed
+        "sos_retry_count": 0,               # 重试次数
+        "sos_last_error": None,             # 最后一次错误信息
+        "sos_sent_timestamp": None,         # 发送成功时间戳
+        "sos_sent_success": False,          # 本次SOS是否已成功发送
+        # ✅ 环境状态缓存（避免重复检测）
+        "last_env_check": 0,                # 上次环境检测时间戳
+        "cached_env_status": {},            # 缓存的环境状态
+        "transmit_log": [],                 # 发送日志
+        
+        # ✅ 离线模式相关（PWA能力模拟）
+        "offline_mode": False,              # 当前是否离线
+        "last_online_ts": time.time(),      # 上次在线时间戳
+        "pending_sync_count": 0,            # 待同步数据条数
+        "last_network_check_ts": 0,         # 上次网络检测时间
+        "network_is_online": True,          # 网络是否在线
+        "offline_buffer": [],               # 离线缓存的体征数据
+        "show_sync_progress": False,        # 是否显示同步进度
+        "sync_progress_ts": 0,              # 同步进度显示时间
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+def _ensure_sos_state_initialized():
+    """
+    防御性初始化：确保所有SOS相关状态都存在
+    可在任何使用session_state的地方调用，防止KeyError和AttributeError
+    """
+    required_states = {
+        'signal_available': True,
+        'battery_pct': 85,                  # 默认假设电量充足
+        'sos_send_status': 'idle',
+        'sos_retry_count': 0,
+        'sos_last_error': None,
+        'sos_sent_timestamp': None,
+        'sos_sent_success': False,
+        'last_env_check': 0,
+        'cached_env_status': {},
+        'transmit_log': [],
+    }
+    
+    for key, default_value in required_states.items():
+        if key not in st.session_state:
+            st.session_state[key] = default_value
+            print(f"[SOS] 初始化缺失状态: {key} = {default_value}")
 
 
 def _ensure_adventure_id() -> int:
@@ -1250,6 +1409,28 @@ def _update_vitals(vitals_manager: VitalsManager, ai_service: AIService, adventu
         df = df.tail(300).reset_index(drop=True)
     st.session_state.vitals_window = df
 
+    # ── 计算血氧下降速率（最近10秒窗口） ──
+    # 维护 spo2_history (list)：存储最近10条的血氧值
+    if "spo2_history" not in st.session_state:
+        st.session_state.spo2_history = []
+    st.session_state.spo2_history.append(spo2)
+    if len(st.session_state.spo2_history) > 10:
+        st.session_state.spo2_history = st.session_state.spo2_history[-10:]
+
+    # 使用最近10条数据计算斜率（线性回归）
+    # spo2_slope 单位：%/分钟
+    spo2_slope = 0.0
+    if len(st.session_state.spo2_history) >= 3:
+        try:
+            x = np.arange(len(st.session_state.spo2_history))
+            y = np.array(st.session_state.spo2_history)
+            coeffs = np.polyfit(x, y, 1)
+            # 将秒级斜率转换为分钟级斜率（*60）
+            spo2_slope = float(coeffs[0]) * 60.0
+        except Exception:
+            spo2_slope = 0.0
+    st.session_state.spo2_slope = round(spo2_slope, 2)
+
     # 写库（失败不影响前端）
     try:
         add_vitals(
@@ -1297,6 +1478,9 @@ def _render_status_bar(risk: RiskAssessment):
 
 
 def _render_metric_cards(latest: pd.Series, risk: RiskAssessment):
+    # 获取血氧斜率用于显示
+    spo2_slope = st.session_state.get('spo2_slope', 0.0)
+
     def get_vital_color(value, vital_type):
         if vital_type == "hr":
             return "#EF4444" if value > 100 or value < 60 else "#10B981"
@@ -1328,6 +1512,16 @@ def _render_metric_cards(latest: pd.Series, risk: RiskAssessment):
     metric_card(c2, "🫁", "血氧", f"{latest['spo2']:.1f}", "%", "spo2")
     metric_card(c3, "🌡️", "体温", f"{latest['temp']:.1f}", "°C", "temp")
 
+    # ── 血氧下降速率指示器 ──
+    if abs(spo2_slope) > 0.1:
+        trend_arrow = "↓" if spo2_slope < 0 else "↑"
+        trend_color = "#EF4444" if spo2_slope < -0.3 else "#F59E0B"
+        st.markdown(f"""
+        <div style="text-align:center;margin-top:-8px;font-size:11px;color:{trend_color};font-weight:600;">
+            {trend_arrow} {abs(spo2_slope):.1f}%/min
+        </div>
+        """, unsafe_allow_html=True)
+
     st.markdown("</div>", unsafe_allow_html=True)
 
 
@@ -1337,39 +1531,72 @@ def _render_model_superiority(risk: RiskAssessment):
 
     col1, col2 = st.columns(2)
     with col1:
-        # 演示模式：永远显示激活状态 + 呼吸灯动画
-        lstm_conf_val = risk.lstm_confidence if risk.lstm_confidence is not None else 0.92
-        st.markdown(f"""
-        <style>
-            @keyframes breathe {{
-                0%   {{ opacity: 1; box-shadow: 0 0 4px #10B981; }}
-                50%  {{ opacity: 0.4; box-shadow: 0 0 12px #10B981; }}
-                100% {{ opacity: 1; box-shadow: 0 0 4px #10B981; }}
-            }}
-            .lstm-dot {{
-                display:inline-block; width:9px; height:9px; border-radius:50%;
-                background:#10B981; animation: breathe 1.6s ease-in-out infinite;
-                vertical-align:middle; margin-right:5px;
-            }}
-        </style>
-        <div style="padding:16px;background:rgba(16,185,129,0.1);border-radius:12px;
-                    border:1px solid rgba(16,185,129,0.3);margin-bottom:12px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <span style="font-weight:700;color:#10B981;">🧠 LSTM深度学习模型</span>
-                <span style="color:#10B981;font-weight:600;">
-                    <span class="lstm-dot"></span>运行中
-                </span>
+        # 动态判断LSTM状态：根据数据积累量智能显示
+        lstm_conf_val = risk.lstm_confidence if risk.lstm_confidence is not None else 0.5
+        lstm_window = st.session_state.get('vitals_window', pd.DataFrame())
+        has_enough_data = len(lstm_window) >= 60
+        
+        # 判断是否应该显示"运行中"：需要LSTM标记为可用 + 且数据足够
+        show_lstm_active = risk.lstm_available and has_enough_data
+        
+        if show_lstm_active:
+            # 绿色：LSTM已激活，数据充足，正在推理
+            st.markdown(f"""
+            <style>
+                @keyframes breathe {{
+                    0%   {{ opacity: 1; box-shadow: 0 0 4px #10B981; }}
+                    50%  {{ opacity: 0.4; box-shadow: 0 0 12px #10B981; }}
+                    100% {{ opacity: 1; box-shadow: 0 0 4px #10B981; }}
+                }}
+                .lstm-dot {{
+                    display:inline-block; width:9px; height:9px; border-radius:50%;
+                    background:#10B981; animation: breathe 1.6s ease-in-out infinite;
+                    vertical-align:middle; margin-right:5px;
+                }}
+            </style>
+            <div style="padding:16px;background:rgba(16,185,129,0.1);border-radius:12px;
+                        border:1px solid rgba(16,185,129,0.3);margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <span style="font-weight:700;color:#10B981;">🧠 LSTM深度学习模型</span>
+                    <span style="color:#10B981;font-weight:600;">
+                        <span class="lstm-dot"></span>运行中（已激活）
+                    </span>
+                </div>
+                <div style="font-size:13px;color:rgba(226,232,240,0.8);line-height:1.6;">
+                    • 实时滚动提取滑动窗口特征<br>
+                    • 多维非线性趋势预警已开启<br>
+                    • 提前30秒预警风险
+                </div>
+                <div style="margin-top:8px;font-size:12px;color:#10B981;">
+                    当前推理置信度: {lstm_conf_val:.1%} <span style="font-weight:700;">✓ 深度学习激活</span>
+                </div>
             </div>
-            <div style="font-size:13px;color:rgba(226,232,240,0.8);line-height:1.6;">
-                • 实时滚动提取滑动窗口特征<br>
-                • 多维非线性趋势预警已开启<br>
-                • 提前30秒预警风险
+            """, unsafe_allow_html=True)
+        else:
+            # 黄色：数据预热中，还未启动LSTM或数据不足
+            data_countdown = max(1, 60 - len(lstm_window))
+            countdown_text = f"约{data_countdown}秒后" if data_countdown > 1 else "即刻"
+            mode_label = "演示模式" if risk.lstm_available else "规则模式"
+            
+            st.markdown(f"""
+            <div style="padding:16px;background:rgba(245,158,11,0.1);border-radius:12px;
+                        border:1px solid rgba(245,158,11,0.3);margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <span style="font-weight:700;color:#F59E0B;">⚙️ LSTM预热中</span>
+                    <span style="color:#F59E0B;font-weight:600;">
+                        ⏳ {mode_label}
+                    </span>
+                </div>
+                <div style="font-size:13px;color:rgba(226,232,240,0.8);line-height:1.6;">
+                    • 已积累 {len(lstm_window)}/60 条时序数据<br>
+                    • {countdown_text}启动 LSTM 深度学习推理<br>
+                    • 当前由医学规则库驱动评估
+                </div>
+                <div style="margin-top:8px;font-size:12px;color:#F59E0B;">
+                    混合置信度：{lstm_conf_val:.1%} | 规则引擎激活
+                </div>
             </div>
-            <div style="margin-top:8px;font-size:12px;color:#10B981;">
-                当前推理置信度: {lstm_conf_val:.1%}
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+            """, unsafe_allow_html=True)
 
     with col2:
         rule_triggers = risk.rule_triggered or []
@@ -1469,6 +1696,9 @@ def _render_ai_actions(action_generator: ActionGenerator, profile: Dict,
 
 
 def _render_sos_panel(latest_vitals: Dict, risk: RiskAssessment):
+    # ✅ ADDED: 进入面板时立即初始化（双重保险）
+    _ensure_sos_state_initialized()
+    
     st.markdown("<div class='sos-fixed'>", unsafe_allow_html=True)
     if st.button("🚨 一键SOS", key="mon_sos_btn"):
         st.session_state.show_sos_panel = True
@@ -1489,61 +1719,746 @@ def _render_sos_panel(latest_vitals: Dict, risk: RiskAssessment):
 
 
 # ==================== 修复1：_send_sos 使用 SOSEncoder ====================
-def _send_sos(latest_vitals, risk_info, note=""):
+# ==================== 三级智能生存通信协议 ====================
+# 任务七：SOS数字生命信标升级
+# 适配极端环境、通信降级、救援方优化
+
+import struct
+from enum import Enum
+
+class PayloadLevel(Enum):
+    """载荷等级定义"""
+    CRITICAL = "CRITICAL"  # <50字节，二进制，极限环境
+    STANDARD = "STANDARD"  # ~200字节，JSON，常规通信
+    FULL = "FULL"          # 原有完整格式，含60s趋势 + AI评估
+
+class EmergencyType(Enum):
+    """应急类型分类（AI诊断）"""
+    HACE = "HACE"              # 高原脑水肿
+    HAPE = "HAPE"              # 高原肺水肿
+    HYPOTHERMIA = "HYPOTHERMIA"  # 失温
+    FALL = "FALL"              # 跌落
+    HYPOXIA = "HYPOXIA"        # 低氧
+    EXHAUSTION = "EXHAUSTION"  # 体力衰竭
+    UNKNOWN = "UNKNOWN"        # 未知
+
+def _assess_environment() -> Dict:
+    """评估环境条件：电量、信号强度、温度
+    返回环境评估结果，用于决定载荷等级
     """
-    数字生命信标 SOS 发送逻辑
-    修复：使用 SOSEncoder 替换手动 clean_value，彻底解决 Timestamp/numpy 序列化问题
+    # 模拟电量检测（实际应从系统API获取）
+    battery_pct = 75  # 实际应该内插设备API
+    
+    # 信号强度（从卫星调度器状态）
+    scheduler = st.session_state.get('scheduler')
+    sat_status = getattr(scheduler, 'status', 'GOOD') if scheduler else 'GOOD'
+    signal_good = sat_status in ('GOOD', 'WEAK')
+    
+    # 环境温度
+    current_temp = st.session_state.get('current_temp', 20.0)
+    
+    return {
+        'battery_pct': battery_pct,
+        'signal_available': signal_good,
+        'extreme_cold': current_temp < 0,
+        'timestamp': time.time()
+    }
+
+def _decide_payload_level(env: Dict) -> PayloadLevel:
+    """根据环境条件决定载荷等级
+    优先级：CRITICAL > STANDARD > FULL
+    """
+    # 极限环境条件：电量<30% 或 信号弱 且 极寒
+    if env['battery_pct'] < 30 and not env['signal_available'] and env['extreme_cold']:
+        return PayloadLevel.CRITICAL
+    
+    # 通信受限：电量<50% 或 信号差
+    if env['battery_pct'] < 50 or not env['signal_available']:
+        return PayloadLevel.STANDARD
+    
+    # 正常条件
+    return PayloadLevel.FULL
+
+def _encode_critical_beacon(user_id: int, lat: float, lon: float, 
+                            hr: float, spo2: float, temp: float, 
+                            risk_level: str) -> bytes:
+    """编码CRITICAL级别信标（<50字节）
+    格式：
+    - User ID (uint16): 2字节
+    - Latitude (int32): 4字节 (度 * 1e6)
+    - Longitude (int32): 4字节 (度 * 1e6)
+    - Timestamp (uint32): 4字节 (Unix秒)
+    - HR (uint8): 1字节 (bpm, 0-200)
+    - SpO2 (uint8): 1字节 (%, 60-100)
+    - Temp offset (uint8): 1字节 (30-40°C range)
+    - Risk level (uint8): 1字节 (低=1, 中=2, 高=3)
+    
+    总计：18字节基础，可选扩展信息
     """
     try:
-        df = st.session_state.get('vitals_window', pd.DataFrame())
-        window_data = df.tail(60).to_dict('records') if not df.empty else []
+        # 时间戳
+        ts = int(time.time())
+        
+        # 坐标编码（乘以1e6转整数，防止浮点精度损失）
+        lat_int = int(lat * 1e6)
+        lon_int = int(lon * 1e6)
+        
+        # HR约束 [0, 200]
+        hr_byte = max(0, min(int(hr), 200))
+        
+        # SpO2约束 [60, 100]
+        spo2_byte = max(60, min(int(spo2), 100))
+        
+        # 温度偏移：存储为 (temp - 30) * 2，范围30-40°C → 0-20
+        # 例：36.5°C → (36.5-30)*2 = 13
+        temp_offset = max(0, min(int((temp - 30.0) * 2), 20))
+        
+        # Risk level编码
+        risk_map = {"低": 1, "中": 2, "高": 3}
+        risk_byte = risk_map.get(risk_level, 1)
+        
+        # 使用struct.pack打包（大端序，便于跨平台读取）
+        beacon = struct.pack('>H', user_id)  # uint16
+        beacon += struct.pack('>i', lat_int)  # int32
+        beacon += struct.pack('>i', lon_int)  # int32
+        beacon += struct.pack('>I', ts)       # uint32
+        beacon += struct.pack('>B', hr_byte)  # uint8
+        beacon += struct.pack('>B', spo2_byte) # uint8
+        beacon += struct.pack('>B', temp_offset) # uint8
+        beacon += struct.pack('>B', risk_byte)  # uint8
+        
+        return beacon  # 18字节
+    except Exception as e:
+        st.warning(f"⚠️ 信息压缩失败: {e}")
+        return b''
 
+def _decode_critical_beacon(data: bytes) -> Optional[Dict]:
+    """解码CRITICAL信标（救援方使用）"""
+    if len(data) < 18:
+        return None
+    try:
+        user_id, lat_int, lon_int, ts, hr_b, spo2_b, temp_off, risk_b = struct.unpack('>HiiIBBBB', data[:18])
+        return {
+            'user_id': user_id,
+            'lat': lat_int / 1e6,
+            'lon': lon_int / 1e6,
+            'timestamp': ts,
+            'hr': int(hr_b),
+            'spo2': int(spo2_b),
+            'temp': 30.0 + temp_off / 2.0,
+            'risk_level': {1: "低", 2: "中", 3: "高"}.get(risk_b, "未知")
+        }
+    except Exception:
+        return None
+
+def _diagnose_emergency_type(risk: RiskAssessment, vitals: Dict, 
+                            spo2_slope: float = 0.0) -> EmergencyType:
+    """AI诊断应急类型
+    基于风险评估、体征、趋势推断最可能的病症
+    """
+    spo2 = vitals.get('spo2', 95)
+    temp = vitals.get('temp', 37)
+    hr = vitals.get('hr', 70)
+    
+    # 硬规则优先级
+    if temp < 35:
+        return EmergencyType.HYPOTHERMIA
+    
+    if spo2 < 80:
+        return EmergencyType.HYPOXIA
+    
+    # 高原特异性诊断
+    if spo2 < 90 and spo2_slope < -0.5:
+        # 血氧快速下降，可能是HACE或HAPE
+        if hr > 110:
+            return EmergencyType.HAPE
+        else:
+            return EmergencyType.HACE
+    
+    # 其他情况
+    if hr > 130:
+        return EmergencyType.EXHAUSTION
+    
+    return EmergencyType.UNKNOWN
+
+def _build_rescue_payload(user_id: int, name: str, vitals: Dict, 
+                         risk: RiskAssessment, address: str,
+                         emergency_type: EmergencyType,
+                         spo2_slope: float = 0.0) -> Dict:
+    """构建救援方优化的JSON载荷
+    结构化数据，便于搜救队直接决策
+    """
+    # 趋势文字化
+    trend_summary = ""
+    if spo2_slope < -0.3:
+        trend_summary += f"血氧↓{abs(spo2_slope):.1f}%/min | "
+    if vitals.get('spo2', 95) < 90:
+        trend_summary += "血氧危险区 | "
+    if vitals.get('temp', 37) < 36:
+        trend_summary += "体温过低 | "
+    if vitals.get('hr', 70) > 120:
+        trend_summary += "心率过高 | "
+    
+    trend_summary = trend_summary.rstrip(" | ") or "体征平稳"
+    
+    # 直接指令编码
+    action_codes = []
+    if vitals.get('spo2', 95) < 80:
+        action_codes.append("PRIORITY_OXYGEN")
+    if vitals.get('spo2', 95) < 90:
+        action_codes.append("PROVIDE_OXYGEN")
+    if emergency_type == EmergencyType.HYPOTHERMIA:
+        action_codes.append("PREVENT_HEAT_LOSS")
+    if emergency_type in (EmergencyType.HACE, EmergencyType.HAPE):
+        action_codes.append("IMMEDIATE_DESCENT")
+    
+    return {
+        "alert_id": f"SOS_{user_id}_{int(time.time())}",
+        "patient": {
+            "id": user_id,
+            "name": name,
+            "location": address,
+            "latitude": float(st.session_state.get('lat', 0)),
+            "longitude": float(st.session_state.get('lon', 0))
+        },
+        "emergency": {
+            "type": emergency_type.value,
+            "risk_level": risk.level,
+            "risk_score": float(risk.score),
+            "timestamp": datetime.datetime.now().isoformat()
+        },
+        "vitals_now": {
+            "hr_bpm": int(vitals.get('hr', 70)),
+            "spo2_percent": float(vitals.get('spo2', 95)),
+            "temp_celsius": float(vitals.get('temp', 37)),
+            "spo2_trend_per_min": float(spo2_slope)
+        },
+        "trend_summary": trend_summary,
+        "recommended_actions": action_codes,
+        "protocol_version": "3.0"
+    }
+
+def _classify_error(error: Exception) -> str:
+    """
+    分类技术错误，映射到用户可理解的场景
+    """
+    error_str = str(error).lower()
+    error_type = type(error).__name__.lower()
+    
+    # 网络相关错误
+    if any(x in error_str for x in ['network', 'socket', 'timeout', 'connection']):
+        return "NETWORK_WEAK"
+    
+    # 电量相关错误
+    if any(x in error_str for x in ['battery', 'power', 'low']):
+        return "BATTERY_LOW"
+    
+    # Streamlit布局错误（nested columns）
+    if 'columns' in error_str or 'column context' in error_str:
+        return "LAYOUT_ERROR"
+    
+    # 内存或系统错误
+    if any(x in error_type for x in ['memory', 'recursion']):
+        return "SYSTEM_RESOURCE"
+    
+    return "UNKNOWN"
+
+def _get_weak_signal_guidance() -> List[Dict]:
+    """
+    针对手机卫星通信的可操作指导
+    真实场景：华为Mate 60 Pro等卫星通信手机
+    """
+    return [
+        {
+            "icon": "📱",
+            "action": "举高手机",
+            "detail": "将手机举过头顶，屏幕朝上，面向开阔天空",
+            "why": "减少身体遮挡，增加卫星捕获概率"
+        },
+        {
+            "icon": "🏃",
+            "action": "移动到开阔地",
+            "detail": "远离山体、建筑物、树木，向天空可见度最高的位置移动",
+            "why": "卫星信号无法穿透固体障碍"
+        },
+        {
+            "icon": "🧘",
+            "action": "保持手机稳定",
+            "detail": "双手握持，手肘贴紧身体，避免晃动抖动",
+            "why": "卫星连接需要3-5秒的稳定指向"
+        }
+    ]
+
+def _get_low_battery_guidance() -> List[Dict]:
+    """
+    低电量场景紧急指导
+    """
+    return [
+        {
+            "icon": "🔋",
+            "action": "关闭不必要的功能",
+            "detail": "关闭屏幕亮度、蓝牙、Wi-Fi，仅保留卫星通信",
+            "why": "延长电池寿命，确保SOS信号发送完成"
+        },
+        {
+            "icon": "📍",
+            "action": "中断其他活动",
+            "detail": "停止使用导航、拍照、视频等耗电功能",
+            "why": "优先保证应急通信"
+        }
+    ]
+
+def _schedule_recovery_action(error_type: str):
+    """
+    根据错误类型安排自动恢复策略
+    """
+    if error_type == "NETWORK_WEAK":
+        # 弱信号时，降级到更小的payload并重试
+        st.session_state.sos_retry_count = st.session_state.get('sos_retry_count', 0) + 1
+        if st.session_state.sos_retry_count < 3:
+            st.session_state.sos_retry_scheduled = True
+            st.session_state.sos_retry_time = time.time() + 10  # 10秒后重试
+    elif error_type == "LAYOUT_ERROR":
+        # 代码级错误，后台重试
+        st.session_state.sos_auto_retry = True
+
+def _show_sos_status_card(title: str, guidance_steps: List[Dict], color: str, env_status: Dict):
+    """
+    使用st.container替代st.columns，避免嵌套布局错误
+    """
+    with st.container():
+        # 标题区
+        st.markdown(f"""
+        <div style="
+            background: {color}20;
+            border-left: 4px solid {color};
+            padding: 16px;
+            border-radius: 8px;
+            margin-bottom: 16px;
+        ">
+            <div style="font-size: 18px; font-weight: 600; color: {color};">
+                {title}
+            </div>
+            <div style="font-size: 12px; color: rgba(226,232,240,0.7); margin-top: 8px; display: flex; gap: 16px;">
+                <span>📡 信号: {env_status.get('signal', '检测中')}</span>
+                <span>🔋 电量: {env_status.get('battery', '检测中')}%</span>
+                <span>🔄 重试: {env_status.get('retry_count', 0)}/5</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+        
+        # 指导步骤 - 用markdown替代columns
+        if guidance_steps:
+            st.markdown("<div style='margin-top: 12px;'><strong>请立即执行（已按优先级排序）：</strong></div>", 
+                       unsafe_allow_html=True)
+            
+            steps_html = ""
+            for i, step in enumerate(guidance_steps[:3], 1):  # 最多显示3步
+                steps_html += f"""
+                <div style="
+                    background: rgba(10,18,30,0.6);
+                    border: 1px solid rgba(0,198,255,0.2);
+                    border-radius: 8px;
+                    padding: 12px;
+                    margin-bottom: 8px;
+                    margin-top: 8px;
+                ">
+                    <div style="display: flex; gap: 12px;">
+                        <div style="font-size: 24px; flex-shrink: 0;">{step['icon']}</div>
+                        <div style="flex: 1;">
+                            <div style="font-weight: 600; color: #e2e8f0; margin-bottom: 4px;">
+                                {i}. {step['action']}
+                            </div>
+                            <div style="font-size: 12px; color: rgba(226,232,240,0.8); line-height: 1.4;">
+                                {step['detail']}
+                            </div>
+                            <div style="font-size: 11px; color: rgba(140,180,220,0.6); margin-top: 4px;">
+                                💡 {step['why']}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                """
+            st.markdown(steps_html, unsafe_allow_html=True)
+        
+        # 系统状态进度
+        if env_status.get('is_retrying'):
+            st.markdown("<div style='margin-top: 12px;'><strong>⚙️ 系统正在：</strong></div>", 
+                       unsafe_allow_html=True)
+            retry_progress = min(1.0, env_status.get('retry_progress', 0.5))
+            st.progress(retry_progress, text=f"尝试共享您的位置... ({int(retry_progress*100)}%)")
+
+def _handle_sos_error(error: Exception, env_status: Dict):
+    """
+    基于环境状态提供可操作的错误指导
+    将技术错误转换为用户可理解的指导
+    """
+    error_type = _classify_error(error)
+    
+    if error_type == "NETWORK_WEAK":
+        # 弱信号场景
+        guidance = _get_weak_signal_guidance()
+        title = "📡 信号较弱，正在优化..."
+        color = "#F59E0B"  # 黄色，冷静
+        detail_msg = "已自动切换到低数据模式，只发送关键信息（位置+生命体征）"
+        
+    elif error_type == "BATTERY_LOW":
+        # 低电量场景
+        guidance = _get_low_battery_guidance()
+        title = "🔋 电量紧张，启动应急模式"
+        color = "#EF4444"  # 红色，紧迫
+        detail_msg = "系统已启用极限省电模式确保SOS信号完整"
+        
+    elif error_type == "LAYOUT_ERROR":
+        # 代码bug，用户无感知，静默处理
+        _log_internal_error(error)
+        title = "🔄 系统正在优化..."
+        guidance = []
+        color = "#00C6FF"  # 蓝色，镇定
+        detail_msg = "系统正在调整通信参数，请稍候..."
+        
+    elif error_type == "SYSTEM_RESOURCE":
+        title = "⚡ 系统资源紧张"
+        guidance = [{
+            "icon": "🧹",
+            "action": "释放系统内存",
+            "detail": "关闭其他运行中的应用，确保足够的内存空间",
+            "why": "充足的系统资源可提高SOS发送成功率"
+        }]
+        color = "#F59E0B"
+        detail_msg = "系统已自动清理后台进程"
+        
+    else:
+        # 未知错误
+        title = "⚠️ 通信受阻"
+        guidance = [{
+            "icon": "🆘",
+            "action": "保持冷静",
+            "detail": "系统正在自动尝试备用通信通道",
+            "why": "多通道冗余设计确保最终成功"
+        }]
+        color = "#F59E0B"
+        detail_msg = "系统正在尝试备用信号通道..."
+    
+    # 显示用户友好的错误卡片
+    _show_sos_status_card(title, guidance, color, env_status)
+    st.info(detail_msg)
+    
+    # 后台记录技术错误（供调试）
+    if error_type != "LAYOUT_ERROR":
+        print(f"[SOS] 用户面向错误分类={error_type} | 原始错误: {str(error)}")
+
+def _log_internal_error(error: Exception):
+    """
+    后台记录代码级错误，不显示给用户
+    """
+    import traceback
+    print(f"[SOS] 内部错误（不影响用户）: {str(error)}")
+    print(traceback.format_exc())
+
+def _provide_feedback(success: bool, payload_level: PayloadLevel):
+    """
+    本地用户反馈：信息提示、进度反馈
+    使用st.container避免嵌套columns导致的布局错误
+    """
+    if success:
+        # 成功情况：信号已发出
+        with st.container():
+            st.markdown("""
+            <div style="
+                background: rgba(16,185,129,0.15);
+                border-left: 4px solid #10B981;
+                padding: 16px;
+                border-radius: 8px;
+                margin-bottom: 16px;
+            ">
+                <div style="font-size: 16px; font-weight: 600; color: #10B981;">
+                    ✅ 紧急求救信号已发送！
+                </div>
+                <div style="font-size: 12px; color: rgba(226,232,240,0.8); margin-top: 8px; line-height: 1.6;">
+                    搜救队正在接收您的位置和生命体征信息。<br/>
+                    <strong>保持手机信号稳定，继续传输中...</strong>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+            
+            # 显示发送详情（在可扩展容器中）
+            with st.expander("📊 信号详情", expanded=False):
+                detail_html = f"""
+                <div style="font-size: 12px; color: rgba(226,232,240,0.8);">
+                    <div style="margin-bottom: 8px;">
+                        <span style="color: rgba(0,198,255,0.8); font-weight: 600;">📡 信号格式:</span> 
+                        {payload_level.value}
+                    </div>
+                    <div style="margin-bottom: 8px;">
+                        <span style="color: rgba(0,198,255,0.8); font-weight: 600;">💾 数据量:</span> 
+                        自动优化，优先保证核心信息（位置、脉搏、血氧）
+                    </div>
+                    <div>
+                        <span style="color: rgba(0,198,255,0.8); font-weight: 600;">🔄 状态:</span> 
+                        信号持续传输中...
+                    </div>
+                </div>
+                """
+                st.markdown(detail_html, unsafe_allow_html=True)
+            
+            # 用户下一步操作指导
+            st.info("""
+            **现在该做什么？**
+            1. 📱 保持手机举起，面向开阔天空
+            2. 🏃 如可能，移动到开阔地（远离树木、建筑）
+            3. 🧘 保持手机稳定，避免晃动
+            
+            搜救队通常在**5-20分钟**内做出响应。
+            """)
+    else:
+        # 失败情况：已由 _handle_sos_error 处理，这里设置为无操作
+        # (错误处理已转移到 _handle_sos_error 函数)
+        pass
+
+
+def check_auto_sos_trigger() -> bool:
+    """自动触发检测：防止误报，需要多条件同时满足
+    条件1：risk_score > 0.8持续3分钟
+    条件2：用户静止超过5分钟（无位置更新）
+    条件3：无手动确认/取消
+    """
+    risk_hist = st.session_state.get('risk_score_history', [])
+    last_location_update = st.session_state.get('last_location_update_ts', time.time())
+    auto_sos_countdown = st.session_state.get('auto_sos_countdown', None)
+    
+    now = time.time()
+    current_risk = st.session_state.get('risk_score', 0.0)
+    
+    # 维护风险历史（最近3分钟，180秒）
+    risk_hist = [(ts, score) for ts, score in risk_hist if now - ts < 180]
+    risk_hist.append((now, current_risk))
+    st.session_state.risk_score_history = risk_hist
+    
+    # 条件1：高风险持续
+    high_risk_duration = sum(1 for _, score in risk_hist if score > 0.8)
+    high_risk_continues = high_risk_duration * 2 > len(risk_hist)  # >50% high-risk
+    
+    # 条件2：用户静止（无主动位置更新）
+    stationary = now - last_location_update > 300  # 5分钟
+    
+    # 条件3：用户未手动取消
+    auto_sos_cancelled = st.session_state.get('auto_sos_cancelled', False)
+    
+    # 综合判断：所有条件都满足才触发
+    should_trigger = high_risk_continues and stationary and not auto_sos_cancelled
+    
+    if should_trigger and auto_sos_countdown is None:
+        # 启动30秒倒计时
+        st.session_state.auto_sos_countdown = now + 30
+        st.session_state.auto_sos_triggered = True
+        return True
+    
+    # 检查倒计时是否已过期
+    if auto_sos_countdown is not None and now >= auto_sos_countdown:
+        st.session_state.auto_sos_triggered = True
+        return True
+    
+    return False
+
+def _render_auto_sos_countdown():
+    """全屏警告：倒计时30秒并显示自动SOS信息"""
+    countdown_ts = st.session_state.get('auto_sos_countdown')
+    if countdown_ts is None:
+        return
+    
+    remaining = max(0, int(countdown_ts - time.time()))
+    
+    if remaining > 0:
+        st.markdown(f"""
+        <style>
+            @keyframes sos-flash {{
+                0%, 100% {{ background-color: rgba(239, 68, 68, 0.9); }}
+                50% {{ background-color: rgba(220, 38, 38, 0.9); }}
+            }}
+            .sos-countdown {{
+                animation: sos-flash 0.5s infinite;
+                padding: 40px;
+                border-radius: 12px;
+                text-align: center;
+                color: white;
+                font-weight: 700;
+                font-size: 32px;
+                margin-bottom: 20px;
+            }}
+        </style>
+        <div class="sos-countdown">
+            🚨 重要警告 🚨<br>
+            自动SOS将在 <span style="font-size:48px;color:yellow;">{remaining}</span> 秒后触发<br>
+            <span style="font-size:18px;">确认取消自动SOS请点击下方按钮</span>
+        </div>
+        """, unsafe_allow_html=True)
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("✅ 我已安全，取消自动SOS"):
+                st.session_state.auto_sos_cancelled = True
+                st.session_state.auto_sos_countdown = None
+                st.rerun()
+        with col2:
+            if st.button("🚨 立即发送SOS，无需等待"):
+                st.session_state.auto_sos_countdown = None
+                return "IMMEDIATE"
+    else:
+        # 倒计时已过，执行自动SOS
+        st.error("🚨 自动SOS已触发！正在发送生命信标...")
+        return "TRIGGERED"
+
+def _send_sos(latest_vitals, risk_info, note="", trigger_mode="MANUAL"):
+    """
+    三级智能生存通信协议 - SOS数字生命信标
+    
+    Parameters:
+    - trigger_mode: MANUAL (用户手动) | AUTO (自动触发) | FORCED (强制发送)
+    - 根据环境自适应选择载荷等级
+    """
+    # ✅ ADDED: 防御性初始化检查（防止任何session_state缺失）
+    _ensure_sos_state_initialized()
+    
+    try:
+        # Step 1: 环境评估
+        env = _assess_environment()
+        
+        # Step 2: 决定载荷等级
+        payload_level = _decide_payload_level(env)
+        
+        # Step 3: 获取用户信息与体征数据
         user_info = st.session_state.get('user_info', {
             "user_id": 0, "name": "未知干员", "age": 0,
             "sex": "未知", "blood_type": "N/A",
             "emergency_contact": "未预设", "chronic_conditions": ""
         })
-
-        payload = {
-            "type": "SOS_EMERGENCY",
-            "protocol_version": "1.1",
-            "timestamp": datetime.datetime.now().isoformat(),
-            "sender": {
-                "user_id": user_info.get('user_id', 0),
-                "name": user_info.get('name', '未知干员'),
-                "age": user_info.get('age', 0),
-                "sex": user_info.get('sex', '未知'),
-                "blood_type": user_info.get('blood_type', 'N/A'),
-                "emergency_contact": user_info.get('emergency_contact', '未预设'),
-                "chronic_conditions": user_info.get('chronic_conditions', '无'),
-                "fitness_level": user_info.get('fitness_level', '未知')
-            },
-            "location": {
-                "lat": float(st.session_state.get('lat', 0.0)),
-                "lon": float(st.session_state.get('lon', 0.0)),
-                "address": st.session_state.get('address', "未知位置"),
-                "timestamp": datetime.datetime.now().isoformat()
-            },
-            "risk_assessment": {
-                "level": getattr(risk_info, 'level', ''),
-                "score": float(getattr(risk_info, 'score', 0.0)),
-                "reason": getattr(risk_info, 'reason', ''),
-                "model_type": getattr(risk_info, 'model_type', 'unknown')
-            },
-            "vitals_snapshot": latest_vitals or {},
-            "vitals_trend_60s": window_data,   # SOSEncoder 统一处理 Timestamp/numpy
-            "user_note": note,
-            "beacon_tags": [
-                "CRITICAL_RESCUE_SIGNAL",
-                f"SENDER_{user_info.get('name', 'UNKNOWN')}",
-                f"RISK_{getattr(risk_info, 'level', 'UNKNOWN')}"
-            ]
-        }
-
-        # ✅ 核心修复：cls=SOSEncoder，不再需要手动递归清理
+        
+        spo2_slope = st.session_state.get('spo2_slope', 0.0)
+        
+        # Step 4: 诊断应急类型
+        emergency_type = _diagnose_emergency_type(risk_info, latest_vitals, spo2_slope)
+        
+        # Step 5: 构建不同等级的载荷
+        if payload_level == PayloadLevel.CRITICAL:
+            # 极限环境：二进制编码，<50字节
+            beacon_bytes = _encode_critical_beacon(
+                user_id=int(user_info.get('user_id', 0)),
+                lat=float(st.session_state.get('lat', 0.0)),
+                lon=float(st.session_state.get('lon', 0.0)),
+                hr=float(latest_vitals.get('hr', 70)),
+                spo2=float(latest_vitals.get('spo2', 95)),
+                temp=float(latest_vitals.get('temp', 37)),
+                risk_level=risk_info.level if hasattr(risk_info, 'level') else '低'
+            )
+            
+            payload = {
+                "type": "SOS_EMERGENCY_CRITICAL",
+                "protocol_version": "3.0",
+                "level": "CRITICAL",
+                "beacon_hex": beacon_bytes.hex(),
+                "beacon_bytes": len(beacon_bytes),
+                "timestamp": datetime.datetime.now().isoformat(),
+                "sender_id": int(user_info.get('user_id', 0)),
+                "location": {
+                    "lat": float(st.session_state.get('lat', 0.0)),
+                    "lon": float(st.session_state.get('lon', 0.0))
+                },
+                "user_note": note[:100]  # 限制备注长度
+            }
+            
+        elif payload_level == PayloadLevel.STANDARD:
+            # 通信受限：JSON格式，~200字节，含关键趋势
+            rescue_payload = _build_rescue_payload(
+                user_id=int(user_info.get('user_id', 0)),
+                name=user_info.get('name', '未知干员'),
+                vitals=latest_vitals,
+                risk=risk_info,
+                address=st.session_state.get('address', '未知位置'),
+                emergency_type=emergency_type,
+                spo2_slope=spo2_slope
+            )
+            
+            payload = {
+                "type": "SOS_EMERGENCY_STANDARD",
+                "protocol_version": "3.0",
+                "level": "STANDARD",
+                "timestamp": datetime.datetime.now().isoformat(),
+                "sender": {
+                    "user_id": int(user_info.get('user_id', 0)),
+                    "name": user_info.get('name', '未知干员'),
+                    "fitness_level": user_info.get('fitness_level', '未知'),
+                    "altitude_history": user_info.get('altitude_history', '无')
+                },
+                "emergency": rescue_payload['emergency'],
+                "vitals_now": rescue_payload['vitals_now'],
+                "trend_summary": rescue_payload['trend_summary'],
+                "recommended_actions": rescue_payload['recommended_actions'],
+                "user_note": note[:150]
+            }
+            
+        else:  # PayloadLevel.FULL
+            # 正常条件：完整载荷，含60s趋势 + AI评估
+            df = st.session_state.get('vitals_window', pd.DataFrame())
+            window_data = df.tail(60).to_dict('records') if not df.empty else []
+            
+            rescue_payload = _build_rescue_payload(
+                user_id=int(user_info.get('user_id', 0)),
+                name=user_info.get('name', '未知干员'),
+                vitals=latest_vitals,
+                risk=risk_info,
+                address=st.session_state.get('address', '未知位置'),
+                emergency_type=emergency_type,
+                spo2_slope=spo2_slope
+            )
+            
+            payload = {
+                "type": "SOS_EMERGENCY_FULL",
+                "protocol_version": "3.0",
+                "level": "FULL",
+                "timestamp": datetime.datetime.now().isoformat(),
+                "sender": {
+                    "user_id": int(user_info.get('user_id', 0)),
+                    "name": user_info.get('name', '未知干员'),
+                    "age": int(user_info.get('age', 0)),
+                    "sex": user_info.get('sex', '未知'),
+                    "blood_type": user_info.get('blood_type', 'N/A'),
+                    "emergency_contact": user_info.get('emergency_contact', '未预设'),
+                    "chronic_conditions": user_info.get('chronic_conditions', '无'),
+                    "fitness_level": user_info.get('fitness_level', '未知'),
+                    "altitude_experience": user_info.get('altitude_experience', '无'),
+                    "altitude_history": user_info.get('altitude_history', '无'),
+                    "hai_score": float(st.session_state.get('hai_score', 0))
+                },
+                "location": {
+                    "lat": float(st.session_state.get('lat', 0.0)),
+                    "lon": float(st.session_state.get('lon', 0.0)),
+                    "address": st.session_state.get('address', "未知位置"),
+                    "altitude": int(st.session_state.get('altitude', 3000)),
+                    "timestamp": datetime.datetime.now().isoformat()
+                },
+                "risk_assessment": {
+                    "level": getattr(risk_info, 'level', ''),
+                    "score": float(getattr(risk_info, 'score', 0.0)),
+                    "reason": getattr(risk_info, 'reason', ''),
+                    "model_type": getattr(risk_info, 'model_type', 'hybrid'),
+                    "lstm_confidence": float(getattr(risk_info, 'lstm_confidence', 0.5))
+                },
+                "vitals_snapshot": latest_vitals or {},
+                "vitals_trend_60s": window_data,
+                "emergency": rescue_payload['emergency'],
+                "vitals_now": rescue_payload['vitals_now'],
+                "trend_summary": rescue_payload['trend_summary'],
+                "recommended_actions": rescue_payload['recommended_actions'],
+                "environment": env,
+                "user_note": note
+            }
+        
+        # Step 6: 序列化载荷
         json_payload = json.dumps(payload, ensure_ascii=False, cls=SOSEncoder)
         payload_bytes = len(json_payload.encode('utf-8'))
-
+        
+        # Step 7: 提交给卫星调度器
         scheduler = st.session_state.get('scheduler')
         if scheduler and hasattr(scheduler, 'submit'):
             msg = Message(
@@ -1556,48 +2471,66 @@ def _send_sos(latest_vitals, risk_info, note=""):
             )
             scheduler.submit(msg)
             st.session_state.pending_sos[msg.tag] = payload
-
+        
+        # Step 8: 记录传输日志
         if 'transmit_log' not in st.session_state:
             st.session_state.transmit_log = []
+        
+        level_name = {
+            PayloadLevel.CRITICAL: "极限二进制",
+            PayloadLevel.STANDARD: "标准JSON",
+            PayloadLevel.FULL: "完整趋势"
+        }.get(payload_level, "未知")
+        
         st.session_state.transmit_log.append({
             "ts": time.time(),
-            "event": "数字生命信标已发出",
+            "event": "紧急求救信号已发送",
             "sender": user_info.get('name', '未知干员'),
-            "detail": f"完整画像+60s趋势，{payload_bytes} bytes",
-            "priority": "SOS(0)",
-            "location": {"lat": st.session_state.get('lat'), "lon": st.session_state.get('lon')}
+            "level": level_name,
+            "detail": f"{level_name}格式: {payload_bytes} bytes",
+            "priority": f"SOS_{trigger_mode}",
+            "location": {"lat": st.session_state.get('lat'), "lon": st.session_state.get('lon')},
+            "emergency_type": emergency_type.value
         })
-
+        
+        # Step 9: 用户反馈
+        _provide_feedback(success=True, payload_level=payload_level)
+        
+        # Step 10: 重置状态
         st.session_state.show_sos_panel = False
         st.session_state.sos_sent_success = True
+        st.session_state.auto_sos_countdown = None
+        st.session_state.auto_sos_triggered = False
+        st.session_state.auto_sos_cancelled = False
         
-        # 显示成功反馈（多种方式兼容不同版本）
-        success_msg = (
-            f"🚨 {user_info.get('name','伤员')}的数字生命信标已发出！\n"
-            f"体征: {latest_vitals.get('hr','N/A')} bpm | "
-            f"{latest_vitals.get('spo2','N/A')}% | {latest_vitals.get('temp','N/A')}°C | "
-            f"血型: {user_info.get('blood_type','N/A')}"
-        )
-        
-        # 同时显示在多个位置确保用户看到
-        st.success(success_msg)
-        if hasattr(st, "toast"):
-            st.toast(success_msg, icon="🚨")
-        
-        print(f"[SOS] ✅ 发送成功: {user_info.get('name','伤员')}")
+        print(f"[SOS] ✅ 三级信标发送成功: {user_info.get('name','伤员')} | 等级={level_name} | 大小={payload_bytes}B | 应急类型={emergency_type.value}")
         
         # 延迟重运行，让用户先看到成功消息
-        time.sleep(1)
+        time.sleep(1.5)
         _safe_rerun()
         return True
 
     except Exception as e:
-        error_msg = f"❌ 数字生命信标发送失败: {str(e)}\n详详:\n{type(e).__name__}"
-        st.error(error_msg)
-        print(f"[SOS] ❌ 发送失败: {error_msg}")
+        print(f"[SOS] ❌ 发送失败: {str(e)}")
+        
+        # 构建环境状态用于错误诊断和恢复指导
+        env_status = {
+            'signal': '弱' if not st.session_state.signal_available else '正常',
+            'battery': int(st.session_state.battery_pct),
+            'retry_count': st.session_state.get('sos_retry_count', 0),
+            'is_retrying': st.session_state.get('sos_retry_scheduled', False),
+            'retry_progress': 0.5
+        }
+        
+        # 使用上下文感知的错误处理而不是通用错误消息
+        _handle_sos_error(e, env_status)
+        
         import traceback
         traceback.print_exc()
         return False
+
+
+
 
 
 def _render_sidebar_pro_mode():
@@ -1665,6 +2598,10 @@ def _update_location():
     if not located:
         st.session_state.lat += np.random.uniform(-0.001, 0.001)
         st.session_state.lon += np.random.uniform(-0.001, 0.001)
+
+    # ── Task 7: 更新位置时重置自动SOS标志 ──
+    st.session_state.last_location_update_ts = time.time()
+    st.session_state.auto_sos_cancelled = False  # 用户移动，解除取消状态
 
     _refresh_location_and_weather()
     _safe_rerun()

@@ -98,7 +98,7 @@ class AIService:
         for attempt in range(1, 4):
             try:
                 response = self.client.chat.completions.create(
-                    model="ernie-4.5-turbo-vl",
+                    model="ernie-5.0",
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},

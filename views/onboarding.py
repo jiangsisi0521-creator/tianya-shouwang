@@ -24,7 +24,7 @@ def _bmi_status(bmi):
     return "肥胖", "badge-red"
 
 
-def _ai_hint(bmi, chronic="", fitness="轻度运动", altitude_exp="无"):
+def _ai_hint(bmi, fitness="轻度运动", altitude_exp="无"):
     """增强版模板建议，基于 BMI + 体质数据"""
     hints = []
 
@@ -38,17 +38,7 @@ def _ai_hint(bmi, chronic="", fitness="轻度运动", altitude_exp="无"):
     else:
         hints.append("建议先做体能优化训练，路线优先低风险，减少高强度暴露时间。")
 
-    # 过敏史建议
-    if chronic and chronic != "无":
-        allergies = chronic if isinstance(chronic, str) else ",".join(chronic)
-        if "药物过敏" in allergies:
-            hints.append("药物过敏：告知同队人员和救援团队，随身携带过敏记录卡。")
-        if "食物过敏" in allergies:
-            hints.append("食物过敏：准备双份补给品，避免团队食物污染。")
-        if "花粉过敏" in allergies:
-            hints.append("花粉过敏：高原地区花粉浓度变化，备好抗敏药物。")
-        if "其他" in allergies:
-            hints.append("特殊过敏：建议事先告知医护人员并随身携带应急用药。")
+    # （已移除过敏史建议 — 保持建议基于 BMI、运动等级与高原经验）
 
     # 运动等级建议
     if fitness == "久坐":
@@ -63,7 +53,7 @@ def _ai_hint(bmi, chronic="", fitness="轻度运动", altitude_exp="无"):
     return " ".join(hints[:3])
 
 
-def _ai_health_advice(bmi, bmi_status, age, chronic, fitness, altitude_exp):
+def _ai_health_advice(bmi, bmi_status, age, altitude_history, fitness, altitude_exp):
     """调用文心模型生成个性化健康建议"""
     try:
         from services.ai_service import AIService
@@ -81,7 +71,7 @@ def _ai_health_advice(bmi, bmi_status, age, chronic, fitness, altitude_exp):
             f"用户画像：\n"
             f"- 年龄：{age}岁\n"
             f"- BMI：{bmi:.1f}（{bmi_status}）\n"
-            f"- 过敏史：{chronic if chronic else '无'}\n"
+            f"- 既往高原反应史：{altitude_history if altitude_history else '无'}\n"
             f"- 运动等级：{fitness}\n"
             f"- 高原经验：{altitude_exp}\n\n"
             "请根据以上信息，生成个性化户外探险健康建议。"
@@ -97,6 +87,71 @@ def _ai_health_advice(bmi, bmi_status, age, chronic, fitness, altitude_exp):
 
 def _bmi_score(bmi):
     return max(0, min(100, int(100 - abs(float(bmi) - 22.0) * 8)))
+
+
+def calculate_hai(bmi, fitness, altitude_exp, age, altitude_history):
+    """
+    计算高原适应力指数 HAI（0-100）。可解释公式：
+
+    子项得分计算：
+    - BMI评分：偏离22越远分数越低，使用：max(0, 100 - |BMI-22|*8)
+    - 运动等级：久坐=60, 轻度=80, 中度=100, 高强度=110（视为优势，可超过100）
+    - 高原经验：无=60, 初次=80, 有经验=100
+    - 年龄：25岁为满分100，偏离每岁扣2分，使用：max(0, 100 - |age-25|*2)
+    - 高原反应史：无=100, 轻度=85, 中度=60, 重度=30
+
+    加权融合（权重）：BMI 30% + 运动 25% + 经验 20% + 年龄 15% + 病史 10%
+
+    返回值：0-100 浮点数（保留一位小数）。
+    """
+    try:
+        bmi = float(bmi)
+    except Exception:
+        bmi = 22.0
+
+    # BMI score
+    bmi_score = max(0.0, 100.0 - abs(bmi - 22.0) * 8.0)
+
+    # fitness mapping
+    fitness_map = {
+        "久坐": 60.0,
+        "轻度运动": 80.0,
+        "中度运动": 100.0,
+        "高强度运动": 110.0,
+    }
+    fitness_score = float(fitness_map.get(str(fitness), 80.0))
+
+    # altitude experience mapping
+    exp_map = {"无": 60.0, "初次": 80.0, "有经验": 100.0}
+    exp_score = float(exp_map.get(str(altitude_exp), 60.0))
+
+    # age score: 25岁为满分，每岁偏离扣2分
+    try:
+        age_v = float(age)
+        age_score = max(0.0, 100.0 - abs(age_v - 25.0) * 2.0)
+    except Exception:
+        age_score = 100.0
+
+    # altitude_history mapping (Lake Louise labels)
+    ah = str(altitude_history or "").strip()
+    if "无（" in ah or ah.startswith("无") or ah == "无":
+        history_score = 100.0
+    elif ah.startswith("轻度"):
+        history_score = 85.0
+    elif ah.startswith("中度"):
+        history_score = 60.0
+    elif ah.startswith("重度"):
+        history_score = 30.0
+    else:
+        history_score = 100.0
+
+    # Weights
+    w_bmi, w_fit, w_exp, w_age, w_hist = 0.30, 0.25, 0.20, 0.15, 0.10
+
+    # Combined raw score (note fitness_score can exceed 100; cap final to 100)
+    raw = (bmi_score * w_bmi + fitness_score * w_fit + exp_score * w_exp + age_score * w_age + history_score * w_hist)
+    hai = max(0.0, min(100.0, raw))
+    return round(hai, 1)
 
 
 def render():
@@ -138,6 +193,38 @@ def render():
             color: rgba(140, 180, 220, 0.8);
             font-size: 13px;
         }
+        /* ===== Custom styling for allergy multiselect to match dark UI ===== */
+        .custom-card .stMultiSelect, .custom-card [data-testid="stMultiselect"] {
+            color: #e2e8f0 !important;
+            font-family: 'Monaco', 'Menlo', 'Consolas', monospace !important;
+        }
+        .custom-card .stMultiSelect > div > div,
+        .custom-card [data-testid="stMultiselect"] > div > div {
+            background-color: rgba(10, 15, 25, 0.88) !important;
+            border: 1px solid rgba(0, 198, 255, 0.14) !important;
+            border-radius: 12px !important;
+            padding: 8px 10px !important;
+        }
+        .custom-card .stMultiSelect button,
+        .custom-card [data-testid="stMultiselect"] button {
+            background: linear-gradient(90deg, rgba(0,180,255,0.12), rgba(0,198,255,0.06)) !important;
+            border: 1px solid rgba(0,198,255,0.22) !important;
+            color: #e2e8f0 !important;
+            border-radius: 10px !important;
+            padding: 4px 8px !important;
+            margin: 3px 3px 3px 0 !important;
+        }
+        .custom-card .stMultiSelect div[role="listbox"],
+        .custom-card [data-testid="stMultiselect"] div[role="listbox"] {
+            background-color: rgba(6, 10, 14, 0.98) !important;
+            border: 1px solid rgba(0, 198, 255, 0.10) !important;
+            color: #e2e8f0 !important;
+        }
+        /* Fallback generic selectors to catch different Streamlit class names */
+        .custom-card .css-1d391kg, .custom-card .css-1n76uvr {
+            background-color: rgba(10, 15, 25, 0.88) !important;
+            color: #e2e8f0 !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -172,14 +259,18 @@ def render():
         weight = st.number_input("体重 (kg)", min_value=30, max_value=200, step=1, key="onboard_weight")
 
         st.markdown("### 🏥 健康档案")
-        allergy_options = ["无", "药物过敏", "食物过敏", "花粉过敏", "其他"]
-        chronic = st.multiselect(
-            "过敏史（可多选）",
-            allergy_options,
-            default=["无"],
-            key="onboard_chronic",
+        # 既往高原反应史（Lake Louise 标准选项）
+        altitude_history = st.selectbox(
+            "既往高原反应史",
+            [
+                "无（从未上过高原或无症状）",
+                "轻度（头痛+头晕，不影响活动）",
+                "中度（头痛+恶心+乏力，活动受限）",
+                "重度（肺水肿/脑水肿史，或需紧急下撤）",
+            ],
+            index=0,
+            key="onboard_altitude_history",
         )
-        chronic_str = ",".join([c for c in chronic if c != "无"]) if "无" not in chronic or len(chronic) > 1 else ""
 
         fitness = st.selectbox(
             "日常运动等级",
@@ -202,23 +293,80 @@ def render():
     status, badge_class = _bmi_status(bmi)
     score = _bmi_score(bmi)
 
+    # 右侧改为展示 HAI（高原适应力指数）卡片，取代单独的 BMI 大字显示
     with col_r:
         st.markdown("<div class='custom-card'>", unsafe_allow_html=True)
-        st.markdown("### 📊 实时评估")
-        st.markdown(f"<div class='onboard-kpi'>{bmi:.1f}</div>", unsafe_allow_html=True)
+        st.markdown("### 📊 高原适应力指数（HAI）")
+
+        # 计算 HAI 并写入 session
+        hai_score = calculate_hai(bmi, fitness, altitude_exp, age, altitude_history)
+        st.session_state['hai_score'] = hai_score
+
+        # 颜色分级
+        if hai_score >= 80:
+            color = "#10B981"
+            level = "优秀"
+        elif hai_score >= 60:
+            color = "#F59E0B"
+            level = "良好"
+        else:
+            color = "#EF4444"
+            level = "需谨慎"
+
+        # HAI 大字 + 自定义进度条
         st.markdown(
-            f"<div class='onboard-kpi-sub'>BMI 状态：<span class='{badge_class}'>{status}</span></div>",
+            f"<div style=\"display:flex;align-items:center;justify-content:space-between;\">"
+            f"<div style=\"font-size:48px;font-weight:800;color:{color};\">{hai_score:.1f}</div>"
+            f"<div style=\"text-align:right;min-width:140px;color:rgba(226,232,240,0.9);\">{level}</div>"
+            f"</div>",
             unsafe_allow_html=True,
         )
-        st.progress(score / 100.0)
-        st.caption(f"身体适配评分：{score}/100（基于 BMI 粗略估算，仅作行前参考）")
+
+        # 简易进度条（HTML）
+        pct = max(0, min(100, float(hai_score)))
+        st.markdown(
+            f"<div style='background:rgba(255,255,255,0.06);border-radius:10px;height:14px;overflow:hidden;'>"
+            f"<div style='width:{pct}%;height:100%;background:{color};transition:width 0.6s;'></div>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+        # 展开显示明细
+        with st.expander("查看 HAI 分项明细"):
+            bmi_s = _bmi_score(bmi)
+            fitness_map = {"久坐": 60.0, "轻度运动": 80.0, "中度运动": 100.0, "高强度运动": 110.0}
+            fitness_s = fitness_map.get(fitness, 80.0)
+            exp_map = {"无": 60.0, "初次": 80.0, "有经验": 100.0}
+            exp_s = exp_map.get(altitude_exp, 60.0)
+            try:
+                age_s = max(0.0, 100.0 - abs(float(age) - 25.0) * 2.0)
+            except Exception:
+                age_s = 100.0
+            ah = str(altitude_history or "")
+            if "无（" in ah or ah.startswith("无"):
+                hist_s = 100.0
+            elif ah.startswith("轻度"):
+                hist_s = 85.0
+            elif ah.startswith("中度"):
+                hist_s = 60.0
+            elif ah.startswith("重度"):
+                hist_s = 30.0
+            else:
+                hist_s = 100.0
+
+            st.write(f"- BMI 得分：{bmi_s}/100")
+            st.write(f"- 运动等级得分：{fitness_s}/110")
+            st.write(f"- 高原经验得分：{exp_s}/100")
+            st.write(f"- 年龄得分：{age_s}/100")
+            st.write(f"- 既往高原反应史得分：{hist_s}/100")
+            st.write(f"- 计算说明：HAI = BMI*30% + 运动*25% + 经验*20% + 年龄*15% + 病史*10%，结果截取0-100")
 
         # AI 个性化建议
-        ai_advice = _ai_health_advice(bmi, status, age, chronic_str, fitness, altitude_exp)
+        ai_advice = _ai_health_advice(bmi, status, age, altitude_history, fitness, altitude_exp)
         if ai_advice:
             st.info(f"🤖 AI 个性化建议：{ai_advice}")
         else:
-            hint = _ai_hint(bmi, chronic_str, fitness, altitude_exp)
+            hint = _ai_hint(bmi, fitness, altitude_exp)
             st.info(f"建议：{hint}")
 
         st.markdown("</div>", unsafe_allow_html=True)
@@ -228,9 +376,11 @@ def render():
         try:
             update_user_profile(
                 user_id, age, height, weight, bmi, status,
-                chronic_conditions=chronic_str,
+                chronic_conditions='',
                 fitness_level=fitness,
                 altitude_experience=altitude_exp,
+                altitude_history=altitude_history,
+                hai_score=hai_score,
             )
             st.session_state.profile_complete = True
             st.session_state.nav_page = "行前规划"

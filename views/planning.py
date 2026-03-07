@@ -6,7 +6,7 @@ import sys
 import streamlit as st
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from models.db import create_adventure, save_report
+from models.db import create_adventure, save_report, get_user_by_id
 from services.ai_service import AIService
 from services.baidu_api import (
     geocode,
@@ -197,6 +197,121 @@ def _weather_icon(text_day):
     if "阴" in txt:
         return "☁️"
     return "🌤️"
+
+
+def calculate_gear_risk(weather, bmi, altitude_m):
+    """
+    计算装备风险与建议。
+
+    公式说明（透明可解释）：
+    1) 体感温度（风寒效应，简化公式）：
+       AT = Ta - 0.0033 * Va * (33 - Ta)
+       - Ta: 空气温度 (°C)
+       - Va: 风速 (m/s) —— 从风级（如"3级"）估算为 Va = wind_level * 1.5 (m/s)
+
+    2) 海拔修正：每上升1000m，温度降低约6.5°C（标准大气递减率）
+       AT_adj = AT - (altitude_m / 1000.0) * 6.5
+
+    3) BMI 代谢系数：以 BMI=22 为基准系数 1.0，每偏离 1 点调整 0.02
+       metab_coef = 1.0 + (bmi - 22.0) * 0.02
+       （>1 表示代谢更高、抗寒略强；<1 则抗寒较弱）
+
+    4) 将代谢系数映射为等效温度修正：
+       metab_temp_offset = (metab_coef - 1.0) * 3.0  # 每 0.1 的系数差约对应 0.3°C
+
+    5) 最终等效体感温度：
+       effective = AT_adj + metab_temp_offset
+
+    输出：dict 包含 risk_level (安全/警告/危险)、badge_color、gaps、suggestion、details
+    """
+    details = {}
+    if not weather:
+        return None
+
+    Ta = weather.get("low") if weather.get("low") is not None else weather.get("high")
+    try:
+        Ta = float(Ta)
+    except Exception:
+        return None
+
+    # 解析风速（尝试从 wc_day 类似 "3级" 提取数字）
+    wc = 0
+    wc_str = str(weather.get("wc_day") or "")
+    m = re.search(r"(\d+)", wc_str)
+    if m:
+        try:
+            wc = int(m.group(1))
+        except Exception:
+            wc = 0
+    # 估算风速 Va (m/s)：近似映射，wind_level * 1.5
+    Va = float(wc) * 1.5
+
+    # 风寒计算（AT）
+    AT = Ta - 0.0033 * Va * (33.0 - Ta)
+
+    # 海拔修正
+    try:
+        alt = float(altitude_m) if altitude_m is not None else 0.0
+    except Exception:
+        alt = 0.0
+    AT_adj = AT - (alt / 1000.0) * 6.5
+
+    # BMI 代谢系数与温度修正
+    try:
+        bmi_v = float(bmi) if bmi is not None else 22.0
+    except Exception:
+        bmi_v = 22.0
+    metab_coef = 1.0 + (bmi_v - 22.0) * 0.02
+    metab_temp_offset = (metab_coef - 1.0) * 3.0
+
+    effective = AT_adj + metab_temp_offset
+
+    # 风险分级阈值（可调整）
+    # effective > 0 : 安全; -10 < effective <= 0 : 警告; effective <= -10 : 危险
+    if effective <= -10.0:
+        risk_level = "危险"
+        badge_color = "#EF4444"
+    elif effective <= 0.0:
+        risk_level = "警告"
+        badge_color = "#F59E0B"
+    else:
+        risk_level = "安全"
+        badge_color = "#10B981"
+
+    # 关键缺口与建议（量化）
+    gaps = []
+    suggestion = ""
+    if effective <= -15:
+        gaps.append("极端低温：需要高等级保暖与睡袋(-20°C)")
+        suggestion = "建议携带羽绒服+保暖手套+防风面罩，睡袋等级≥-20°C，并准备应急热源。"
+    elif effective <= -10:
+        gaps.append("低温：中等至高等级保暖不足")
+        suggestion = "建议携带羽绒服、保暖手套、应急毯；夜间睡袋建议-10°C 级别。"
+    elif effective <= -5:
+        gaps.append("寒冷：建议增加中间保暖层")
+        suggestion = "建议携带抓绒中层与保暖上衣；视夜间温度考虑羽绒外套。"
+    elif effective <= 0:
+        gaps.append("偏凉：轻保暖建议")
+        suggestion = "建议携带中层保暖与防风外套。"
+    else:
+        gaps.append("无明显保暖缺口")
+        suggestion = "当前无需额外高等级保暖装备，关注降水与夜间温差即可。"
+
+    details["Ta"] = Ta
+    details["Va_m_s"] = round(Va, 2)
+    details["AT_raw"] = round(AT, 2)
+    details["AT_altitude_adjusted"] = round(AT_adj, 2)
+    details["metab_coef"] = round(metab_coef, 3)
+    details["metab_temp_offset"] = round(metab_temp_offset, 2)
+    details["effective_temp"] = round(effective, 2)
+
+    return {
+        "risk_level": risk_level,
+        "badge_color": badge_color,
+        "gaps": gaps,
+        "suggestion": suggestion,
+        "details": details,
+    }
 
 
 def _risk_badge_class(level):
@@ -546,13 +661,51 @@ def render():
             if advice:
                 st.info(f"综合建议：{advice}")
 
-            equipment = detail.get("equipment_tips") or []
-            if isinstance(equipment, str):
-                equipment = [equipment]
-            if equipment:
-                st.markdown("#### 🎒 装备建议")
-                for i, eq in enumerate(equipment):
-                    st.checkbox(str(eq), value=True, key=f"planning_eq_{i}_{eq}")
+            # 装备建议：改为动态装备风险匹配，由天气与BMI计算提示（移除静态复选框）
+            # 计算目标日期的天气摘要
+            target_day = None
+            for d in selected_days:
+                if str(d.get("date") or "")[:10] == str(selected_date)[:10]:
+                    target_day = d
+                    break
+
+            # 获取BMI：优先使用页面会话中的初始上报值，否则尝试从用户画像读取
+            bmi = None
+            try:
+                h = st.session_state.get("onboard_height")
+                w = st.session_state.get("onboard_weight")
+                if h and w:
+                    bmi = float(w) / ((float(h) / 100.0) ** 2)
+                else:
+                    user = get_user_by_id(st.session_state.get("user_id")) if st.session_state.get("user_id") else None
+                    if user and user.get("bmi") is not None:
+                        bmi = float(user.get("bmi"))
+            except Exception:
+                bmi = None
+
+            gear = calculate_gear_risk(target_day, bmi, query.get("elevation"))
+            if gear:
+                # 风险徽章
+                rl = gear.get("risk_level")
+                color = gear.get("badge_color", "#F59E0B")
+                st.markdown(
+                    f"<div style='margin-top:8px;display:flex;align-items:center;gap:8px;'>"
+                    f"<span style='display:inline-block;padding:6px 10px;border-radius:12px;background:{color};color:#fff;font-weight:700;'>{rl}</span>"
+                    f"<div style='color:rgba(226,232,240,0.9)'>建议：{gear.get('suggestion')}</div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+                # 展示计算过程
+                with st.expander("查看装备风险计算过程与量化细节"):
+                    det = gear.get("details", {})
+                    st.write(f"- 空气温度 (Ta): {det.get('Ta')} °C")
+                    st.write(f"- 估算风速 (Va): {det.get('Va_m_s')} m/s")
+                    st.write(f"- 风寒体感 (AT): {det.get('AT_raw')} °C")
+                    st.write(f"- 海拔修正后 (AT_altitude_adjusted): {det.get('AT_altitude_adjusted')} °C")
+                    st.write(f"- BMI 代谢系数 (metab_coef): {det.get('metab_coef')}，对应温度修正 {det.get('metab_temp_offset')} °C")
+                    st.write(f"- 最终等效体感温度: {det.get('effective_temp')} °C")
+                    st.markdown("**关键缺口：** " + ("; ".join(gear.get('gaps', [])) or "无"))
             st.markdown("</div>", unsafe_allow_html=True)
 
     with st.expander("🛰️ 卫星地图", expanded=False):
